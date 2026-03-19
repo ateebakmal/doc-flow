@@ -1,0 +1,197 @@
+// Some prisma caveats that didnt allow me to create complex indexes and i created them manually
+// CREATE UNIQUE INDEX IF NOT EXISTS tags_user_name_lower_unique
+// ON tags (user_id, lower(name));
+
+// -- 2) Case-insensitive file name index (for search/filter)
+// CREATE INDEX IF NOT EXISTS files_user_name_lower_idx
+// ON files (user_id, lower(name));
+
+// -- 3) Partial index for pending sync jobs retry worker
+// -- Optimizes queries that fetch pending jobs due for retry
+// CREATE INDEX IF NOT EXISTS sync_jobs_pending_retry_idx
+// ON sync_jobs (next_retry_at)
+// WHERE status = 'pending';
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/**
+ * Enums (recommended)
+ * Your SQL uses TEXT for action/status/target_table.
+ * Prisma enums make your app code safer.
+ */
+enum SyncJobAction {
+  INSERT
+  UPDATE
+  DELETE
+}
+
+enum SyncJobTargetTable {
+  files
+  folders
+}
+
+enum SyncJobStatus {
+  pending
+  completed
+  failed
+}
+
+model User {
+  id         String  @id @default(uuid()) @db.Uuid
+  email      String  @unique
+  name       String?
+  avatar_url String?
+  google_sub String  @unique
+
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  updated_at DateTime @updatedAt @db.Timestamptz(6)
+
+  // Relations
+  google_tokens GoogleToken?
+  folders       Folder[]
+  files         File[]
+  tags          Tag[]
+  sync_jobs     SyncJob[]
+
+  @@map("users")
+}
+
+model GoogleToken {
+  id                   String    @id @default(uuid()) @db.Uuid
+  user_id              String    @unique @db.Uuid
+  refresh_token        String
+  access_token         String?
+  token_expiry         DateTime? @db.Timestamptz(6)
+  drive_root_folder_id String?
+
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  updated_at DateTime @updatedAt @db.Timestamptz(6)
+
+  // 1:1 with User
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@map("google_tokens")
+}
+
+model Folder {
+  id              String  @id @default(uuid()) @db.Uuid
+  user_id         String  @db.Uuid
+  drive_folder_id String
+  name            String
+  parent_id       String? @db.Uuid
+  is_root         Boolean @default(false)
+
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime  @updatedAt @db.Timestamptz(6)
+  last_synced_at DateTime? @db.Timestamptz(6)
+
+  // Relations
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  // Self relation (parent/children)
+  parent   Folder?  @relation("FolderToChildren", fields: [parent_id], references: [id], onDelete: Cascade)
+  children Folder[] @relation("FolderToChildren")
+
+  files File[]
+
+  // Unique constraint from SQL: UNIQUE(user_id, drive_folder_id)
+  @@unique([user_id, drive_folder_id])
+  // Indexes from SQL (supported ones)
+  @@index([user_id, parent_id])
+  @@index([drive_folder_id])
+  @@map("folders")
+}
+
+model File {
+  id            String @id @default(uuid()) @db.Uuid
+  user_id       String @db.Uuid
+  drive_file_id String
+  folder_id     String @db.Uuid
+
+  name                String
+  mime_type           String?
+  size                BigInt?
+  drive_thumbnail_url String?
+
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
+  modified_at    DateTime? @db.Timestamptz(6)
+  last_synced_at DateTime? @db.Timestamptz(6)
+
+  // Relations
+  user   User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  folder Folder @relation(fields: [folder_id], references: [id], onDelete: Cascade)
+
+  file_tags FileTag[]
+
+  // Unique constraint from SQL: UNIQUE(user_id, drive_file_id)
+  @@unique([user_id, drive_file_id])
+  // Indexes from SQL (supported ones)
+  @@index([user_id, folder_id])
+  @@index([drive_file_id])
+  @@index([user_id, mime_type])
+  @@index([user_id, created_at])
+  @@map("files")
+}
+
+model Tag {
+  id      String @id @default(uuid()) @db.Uuid
+  user_id String @db.Uuid
+  name    String
+  color   String @default("#6B7280")
+
+  user      User      @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  file_tags FileTag[]
+
+  /**
+   * IMPORTANT:
+   * Your SQL uses UNIQUE(user_id, lower(name)) for case-insensitive uniqueness.
+   * Prisma schema cannot express functional unique indexes like lower(name) directly.
+   * We'll add this in a migration SQL manually.
+   */
+
+  // Supported index
+  @@index([user_id])
+  @@map("tags")
+}
+
+model FileTag {
+  file_id     String   @db.Uuid
+  tag_id      String   @db.Uuid
+  assigned_at DateTime @default(now()) @db.Timestamptz(6)
+
+  file File @relation(fields: [file_id], references: [id], onDelete: Cascade)
+  tag  Tag  @relation(fields: [tag_id], references: [id], onDelete: Cascade)
+
+  // Composite PK from SQL: PRIMARY KEY (file_id, tag_id)
+  @@id([file_id, tag_id])
+  // Indexes from SQL
+  @@index([file_id])
+  @@index([tag_id])
+  @@map("file_tags")
+}
+
+model SyncJob {
+  id            String             @id @default(uuid()) @db.Uuid
+  user_id       String             @db.Uuid
+  action        SyncJobAction
+  target_table  SyncJobTargetTable
+  payload       Json
+  status        SyncJobStatus      @default(pending)
+  retries       Int                @default(0)
+  max_retries   Int                @default(5)
+  next_retry_at DateTime           @default(now()) @db.Timestamptz(6)
+  error_log     String?
+  created_at    DateTime           @default(now()) @db.Timestamptz(6)
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  // General index (partial index from SQL will be manual)
+  @@index([status, next_retry_at])
+  @@map("sync_jobs")
+}
